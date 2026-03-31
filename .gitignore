@@ -1,0 +1,35 @@
+# Создаём .gitignore
+cat > .gitignore << 'EOF'
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.env
+.venv
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Local config
+config.local.py
+EOF
+
+# Добавляем и коммитим
+git add .gitignore
+git commit -m "Add .gitignore"
+git push

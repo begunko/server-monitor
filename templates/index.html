@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Server Monitor</title>
+    <link rel="stylesheet" href="/static/style.css">
+    <script>
+        let updateInterval = null;
+
+        function formatBytes(bytes) {
+            if (bytes === 0) return '0 B';
+            const k = 1024;
+            const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
+            const i = Math.floor(Math.log(bytes) / Math.log(k));
+            return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+        }
+
+        function formatNumber(num) {
+            return new Intl.NumberFormat().format(num);
+        }
+
+        function updateStats() {
+            fetch('/api/stats')
+                .then(response => response.json())
+                .then(data => {
+                    // Обновляем общую информацию
+                    document.getElementById('hostname').textContent = data.hostname;
+                    document.getElementById('system').textContent = data.system;
+                    document.getElementById('timestamp').textContent = data.timestamp;
+                    document.getElementById('uptime').textContent = 
+                        `${data.uptime.days}д ${data.uptime.hours}ч ${data.uptime.minutes}м`;
+                    
+                    // CPU общая загрузка
+                    const cpuTotal = document.getElementById('cpu-total');
+                    cpuTotal.textContent = data.cpu.total_percent + '%';
+                    cpuTotal.style.width = data.cpu.total_percent + '%';
+                    
+                    // CPU частота
+                    if (data.cpu.frequency.current) {
+                        document.getElementById('cpu-freq').textContent = 
+                            data.cpu.frequency.current.toFixed(0) + ' MHz';
+                    }
+                    
+                    // Load average
+                    document.getElementById('load-avg').textContent = 
+                        `${data.cpu.load_avg['1min'].toFixed(2)} / ${data.cpu.load_avg['5min'].toFixed(2)} / ${data.cpu.load_avg['15min'].toFixed(2)}`;
+                    
+                    // Температура
+                    if (data.cpu.temperature) {
+                        document.getElementById('cpu-temp').textContent = data.cpu.temperature.toFixed(1) + '°C';
+                    } else {
+                        document.getElementById('cpu-temp').textContent = 'N/A';
+                    }
+                    
+                    // Ядра
+                    const coresContainer = document.getElementById('cores-container');
+                    coresContainer.innerHTML = '';
+                    data.cpu.per_core.forEach(core => {
+                        const coreDiv = document.createElement('div');
+                        coreDiv.className = 'core-item';
+                        coreDiv.innerHTML = `
+                            <span>Ядро ${core.core}</span>
+                            <div class="progress-bar">
+                                <div class="progress-fill" style="width: ${core.percent}%">${core.percent}%</div>
+                            </div>
+                        `;
+                        coresContainer.appendChild(coreDiv);
+                    });
+                    
+                    // Память
+                    const memPercent = document.getElementById('mem-percent');
+                    memPercent.textContent = data.memory.percent + '%';
+                    memPercent.style.width = data.memory.percent + '%';
+                    
+                    document.getElementById('mem-total').textContent = formatBytes(data.memory.total);
+                    document.getElementById('mem-used').textContent = formatBytes(data.memory.used);
+                    document.getElementById('mem-available').textContent = formatBytes(data.memory.available);
+                    
+                    // Swap
+                    const swapPercent = document.getElementById('swap-percent');
+                    if (data.memory.swap_total > 0) {
+                        swapPercent.textContent = data.memory.swap_percent + '%';
+                        swapPercent.style.width = data.memory.swap_percent + '%';
+                        document.getElementById('swap-total').textContent = formatBytes(data.memory.swap_total);
+                        document.getElementById('swap-used').textContent = formatBytes(data.memory.swap_used);
+                    } else {
+                        document.getElementById('swap-info').innerHTML = '<p>Swap не настроен</p>';
+                    }
+                    
+                    // Диски
+                    const disksContainer = document.getElementById('disks-container');
+                    disksContainer.innerHTML = '';
+                    data.disks.forEach(disk => {
+                        const diskDiv = document.createElement('div');
+                        diskDiv.className = 'disk-item';
+                        diskDiv.innerHTML = `
+                            <div class="disk-header">
+                                <strong>${disk.device}</strong> (${disk.mount})
+                            </div>
+                            <div class="progress-bar">
+                                <div class="progress-fill" style="width: ${disk.percent}%">${disk.percent}%</div>
+                            </div>
+                            <div class="disk-stats">
+                                Всего: ${formatBytes(disk.total)} | Использовано: ${formatBytes(disk.used)} | Свободно: ${formatBytes(disk.free)}
+                            </div>
+                        `;
+                        disksContainer.appendChild(diskDiv);
+                    });
+                    
+                    // Сеть
+                    document.getElementById('net-sent').textContent = formatBytes(data.network.bytes_sent);
+                    document.getElementById('net-recv').textContent = formatBytes(data.network.bytes_recv);
+                    document.getElementById('packets-sent').textContent = formatNumber(data.network.packets_sent);
+                    document.getElementById('packets-recv').textContent = formatNumber(data.network.packets_recv);
+                    
+                    // Процессы
+                    const processesContainer = document.getElementById('processes-container');
+                    processesContainer.innerHTML = '';
+                    data.processes.forEach(proc => {
+                        const row = document.createElement('tr');
+                        row.innerHTML = `
+                            <td>${proc.pid}</td>
+                            <td>${proc.name}</td>
+                            <td>${proc.cpu.toFixed(1)}%</td>
+                            <td>${proc.memory.toFixed(1)}%</td>
+                        `;
+                        processesContainer.appendChild(row);
+                    });
+                })
+                .catch(error => console.error('Error fetching stats:', error));
+        }
+
+        // Автообновление каждые 2 секунды
+        function startAutoUpdate() {
+            if (updateInterval) clearInterval(updateInterval);
+            updateInterval = setInterval(updateStats, 2000);
+        }
+
+        // Запускаем при загрузке страницы
+        document.addEventListener('DOMContentLoaded', () => {
+            updateStats();
+            startAutoUpdate();
+        });
+    </script>
+</head>
+<body>
+    <div class="container">
+        <h1>📊 Server Monitor Dashboard</h1>
+        
+        <div class="info-bar">
+            <div>🖥️ <strong>Хост:</strong> <span id="hostname">-</span></div>
+            <div>⚙️ <strong>Система:</strong> <span id="system">-</span></div>
+            <div>⏱️ <strong>Время работы:</strong> <span id="uptime">-</span></div>
+            <div>🕐 <strong>Обновлено:</strong> <span id="timestamp">-</span></div>
+        </div>
+        
+        <div class="grid">
+            <!-- CPU секция -->
+            <div class="card">
+                <h2>💻 CPU</h2>
+                <div class="metric">
+                    <span>Общая загрузка:</span>
+                    <div class="progress-bar">
+                        <div class="progress-fill" id="cpu-total">0%</div>
+                    </div>
+                </div>
+                <div class="metric">
+                    <span>Частота:</span>
+                    <span id="cpu-freq">-</span>
+                </div>
+                <div class="metric">
+                    <span>Load Average (1/5/15):</span>
+                    <span id="load-avg">-</span>
+                </div>
+                <div class="metric">
+                    <span>Температура:</span>
+                    <span id="cpu-temp">-</span>
+                </div>
+                <h3>Загрузка ядер:</h3>
+                <div id="cores-container"></div>
+            </div>
+            
+            <!-- Memory секция -->
+            <div class="card">
+                <h2>🧠 Память</h2>
+                <div class="metric">
+                    <span>Использование RAM:</span>
+                    <div class="progress-bar">
+                        <div class="progress-fill" id="mem-percent">0%</div>
+                    </div>
+                </div>
+                <div>Всего: <span id="mem-total">-</span></div>
+                <div>Использовано: <span id="mem-used">-</span></div>
+                <div>Доступно: <span id="mem-available">-</span></div>
+                
+                <h3>Swap</h3>
+                <div id="swap-info">
+                    <div class="metric">
+                        <div class="progress-bar">
+                            <div class="progress-fill" id="swap-percent">0%</div>
+                        </div>
+                    </div>
+                    <div>Всего: <span id="swap-total">-</span></div>
+                    <div>Использовано: <span id="swap-used">-</span></div>
+                </div>
+            </div>
+            
+            <!-- Network секция -->
+            <div class="card">
+                <h2>🌐 Сеть</h2>
+                <div>📤 Отправлено: <strong id="net-sent">-</strong></div>
+                <div>📥 Получено: <strong id="net-recv">-</strong></div>
+                <div>📦 Пакетов отправлено: <span id="packets-sent">-</span></div>
+                <div>📦 Пакетов получено: <span id="packets-recv">-</span></div>
+            </div>
+        </div>
+        
+        <!-- Disks секция -->
+        <div class="card full-width">
+            <h2>💾 Диски</h2>
+            <div id="disks-container"></div>
+        </div>
+        
+        <!-- Processes секция -->
+        <div class="card full-width">
+            <h2>📈 Топ процессов по CPU</h2>
+            <table class="processes-table">
+                <thead>
+                    <tr>
+                        <th>PID</th>
+                        <th>Процесс</th>
+                        <th>CPU %</th>
+                        <th>Memory %</th>
+                    </tr>
+                </thead>
+                <tbody id="processes-container">
+                    <tr><td colspan="4">Загрузка...</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</body>
+</html>
