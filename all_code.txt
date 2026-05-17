@@ -1,0 +1,1400 @@
+================================================================================
+СОБРАННЫЙ КОД ПРОЕКТА
+Папка: /home/engine/Dev/server-monitor
+================================================================================
+
+
+================================================================================
+📄 ФАЙЛ: .gitignore
+📏 Размер: 324 символов
+================================================================================
+
+# Создаём .gitignore
+cat > .gitignore << 'EOF'
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.env
+.venv
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Local config
+config.local.py
+EOF
+
+# Добавляем и коммитим
+git add .gitignore
+git commit -m "Add .gitignore"
+git push
+
+
+================================================================================
+📄 ФАЙЛ: app.py
+📏 Размер: 2775 символов
+================================================================================
+
+"""Server Monitor — главный файл приложения"""
+
+import time
+from datetime import datetime
+import platform
+
+from flask import Flask, render_template, jsonify
+
+from monitors.cpu import get_cpu_stats
+from monitors.memory import get_memory_stats
+from monitors.gpu import get_gpu_stats
+from monitors.disks import get_disk_stats
+from monitors.network import get_network_stats, ping_hosts
+from monitors.sensors import (
+    get_sensors_raw_output,
+    extract_temps,
+    get_cpu_temp,
+    get_cpu_temps_by_socket,
+)
+from monitors.processes import get_top_processes
+from monitors.alerts import check_alerts
+
+app = Flask(__name__)
+
+
+def get_system_info():
+    """Собирает всю статистику системы"""
+    # Базовые данные
+    cpu = get_cpu_stats()
+    memory = get_memory_stats()
+    disks = get_disk_stats()
+    network = get_network_stats()
+    pings = ping_hosts()
+
+    # ОДИН вызов sensors -u для всего
+    sensors_output = get_sensors_raw_output()
+
+    # Температуры из sensors
+    all_temps = extract_temps(sensors_output)
+    cpu_temp = get_cpu_temp(all_temps)
+    socket_temps = get_cpu_temps_by_socket(sensors_output)
+
+    # GPU — передаём тот же вывод sensors
+    gpu = get_gpu_stats(sensors_output)
+
+    # Процессы
+    processes = get_top_processes()
+
+    # Алерты
+    alerts = check_alerts(cpu_temp, gpu, memory["percent"])
+
+    # Uptime
+    boot_time = __import__("psutil").boot_time()
+    uptime_seconds = int(time.time() - boot_time)
+
+    return {
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "hostname": platform.node(),
+        "system": f"{platform.system()} {platform.release()}",
+        "cpu": {
+            **cpu,
+            "temperature": cpu_temp,
+            "socket_temps": socket_temps,
+        },
+        "all_temps": all_temps,
+        "gpu": gpu,
+        "memory": memory,
+        "disks": disks,
+        "network": network,
+        "pings": pings,
+        "processes": processes,
+        "uptime_seconds": uptime_seconds,
+        "alerts": alerts,
+    }
+
+
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+
+@app.route("/api/stats")
+def api_stats():
+    return jsonify(get_system_info())
+
+
+@app.route("/health")
+def health():
+    return jsonify({"status": "ok", "timestamp": datetime.now().isoformat()})
+
+
+if __name__ == "__main__":
+    sensors_output = get_sensors_raw_output()
+    socket_temps = get_cpu_temps_by_socket(sensors_output)
+    gpu_test = get_gpu_stats(sensors_output)
+
+    print(f"[INFO] CPU Socket temps: {socket_temps}")
+    print(f"[INFO] GPUs found: {len(gpu_test)}")
+    for g in gpu_test:
+        print(
+            f"  - {g['name']} (driver: {g['driver']}, temp: {g.get('temperature')}°C, voltage: {g.get('voltage')}V)"
+        )
+
+    app.run(host="0.0.0.0", port=5000, debug=False)
+
+
+
+================================================================================
+📄 ФАЙЛ: config.py
+📏 Размер: 245 символов
+================================================================================
+
+"""Конфигурация и пороговые значения для алертов"""
+
+THRESHOLDS = {
+    "cpu_temp": 75,
+    "gpu_temp": 80,
+    "cpu_percent": 90,
+    "memory_percent": 90,
+    "disk_percent": 85,
+}
+
+LOG_DIR_NAME = ".server-monitor"
+PEAK_LOG_NAME = "peaks.csv"
+
+
+
+================================================================================
+📄 ФАЙЛ: monitors/alerts.py
+📏 Размер: 1032 символов
+================================================================================
+
+"""Проверка порогов и генерация алертов"""
+
+from config import THRESHOLDS
+
+
+def check_alerts(cpu_temp, gpu_stats, memory_percent):
+    alerts = []
+
+    if cpu_temp and cpu_temp > THRESHOLDS["cpu_temp"]:
+        alerts.append(
+            {
+                "source": "CPU",
+                "message": f"Температура {cpu_temp}°C",
+                "level": "danger",
+            }
+        )
+
+    for gpu in gpu_stats:
+        if gpu.get("temperature") and gpu["temperature"] > THRESHOLDS["gpu_temp"]:
+            alerts.append(
+                {
+                    "source": f"GPU {gpu['index']} ({gpu.get('driver', 'unknown')})",
+                    "message": f"Температура {gpu['temperature']}°C",
+                    "level": "danger",
+                }
+            )
+
+    if memory_percent > THRESHOLDS["memory_percent"]:
+        alerts.append(
+            {
+                "source": "RAM",
+                "message": f"Загрузка {memory_percent}%",
+                "level": "warning",
+            }
+        )
+
+    return alerts
+
+
+
+================================================================================
+📄 ФАЙЛ: monitors/cpu.py
+📏 Размер: 1007 символов
+================================================================================
+
+"""Сбор статистики процессора(ов)"""
+
+import os
+import psutil
+
+
+def get_cpu_stats():
+    """Возвращает полную стату по CPU, включая per-core загрузку"""
+    cpu_percent = psutil.cpu_percent(interval=0.5, percpu=True)
+    cpu_freq = psutil.cpu_freq()
+    load_avg = os.getloadavg()
+    cpu_stats = psutil.cpu_stats()
+
+    per_core = [{"core": i, "percent": round(p, 1)} for i, p in enumerate(cpu_percent)]
+
+    return {
+        "total_percent": round(psutil.cpu_percent(interval=0.1), 1),
+        "cores": psutil.cpu_count(logical=True),
+        "physical_cores": psutil.cpu_count(logical=False),
+        "frequency_current": round(cpu_freq.current) if cpu_freq else None,
+        "frequency_max": round(cpu_freq.max) if cpu_freq else None,
+        "load_avg_1m": round(load_avg[0], 2),
+        "load_avg_5m": round(load_avg[1], 2),
+        "load_avg_15m": round(load_avg[2], 2),
+        "per_core": per_core,
+        "ctx_switches": cpu_stats.ctx_switches,
+        "interrupts": cpu_stats.interrupts,
+    }
+
+
+
+================================================================================
+📄 ФАЙЛ: monitors/disks.py
+📏 Размер: 598 символов
+================================================================================
+
+"""Сбор информации о дисках"""
+
+import psutil
+
+
+def get_disk_stats():
+    disks = []
+    for part in psutil.disk_partitions():
+        try:
+            usage = psutil.disk_usage(part.mountpoint)
+            disks.append(
+                {
+                    "device": part.device,
+                    "mount": part.mountpoint,
+                    "total": usage.total,
+                    "used": usage.used,
+                    "free": usage.free,
+                    "percent": usage.percent,
+                }
+            )
+        except PermissionError:
+            continue
+    return disks
+
+
+
+================================================================================
+📄 ФАЙЛ: monitors/gpu.py
+📏 Размер: 2847 символов
+================================================================================
+
+"""Сбор статистики GPU: Nouveau и NVIDIA (регулярки)"""
+
+import subprocess
+import re
+
+
+def _get_gpu_nvidia_ml():
+    """GPU через проприетарный драйвер NVIDIA"""
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+    except Exception:
+        return []
+
+    gpus = []
+    for i in range(pynvml.nvmlDeviceGetCount()):
+        handle = pynvml.nvmlDeviceGetHandleByIndex(i)
+        name = pynvml.nvmlDeviceGetName(handle)
+        mem_info = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        util = pynvml.nvmlDeviceGetUtilizationRates(handle)
+        temp = pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU)
+        power = pynvml.nvmlDeviceGetPowerUsage(handle) / 1000
+        fan_speed = None
+        try:
+            fan_speed = pynvml.nvmlDeviceGetFanSpeed(handle)
+        except Exception:
+            pass
+        gpus.append(
+            {
+                "index": i,
+                "name": name,
+                "driver": "nvidia",
+                "temperature": temp,
+                "gpu_util": util.gpu,
+                "memory_util": util.memory,
+                "memory_total": mem_info.total,
+                "memory_used": mem_info.used,
+                "memory_free": mem_info.free,
+                "power_watts": round(power, 1),
+                "fan_speed": fan_speed,
+            }
+        )
+    return gpus
+
+
+def _parse_nouveau(sensors_output=None):
+    """Через регулярки ищет температуру и напряжение GPU в выводе sensors -u"""
+    if sensors_output is None:
+        try:
+            sensors_output = subprocess.check_output(
+                "sensors -u", shell=True, text=True, timeout=5
+            )
+        except Exception:
+            return []
+
+    # Проверяем, есть ли вообще nouveau
+    if "nouveau" not in sensors_output:
+        return []
+
+    # Простейшая регулярка: ищем temp1_input в блоке после nouveau-...
+    temp_match = re.search(
+        r"nouveau.*?temp1_input:\s+([\d.]+)", sensors_output, re.DOTALL
+    )
+    temp = round(float(temp_match.group(1)), 1) if temp_match else None
+
+    volt_match = re.search(
+        r"nouveau.*?in0_input:\s+([\d.]+)", sensors_output, re.DOTALL
+    )
+    voltage = round(float(volt_match.group(1)), 3) if volt_match else None
+
+    return [
+        {
+            "index": 0,
+            "name": "NVIDIA GeForce GT 730 (Nouveau)",
+            "driver": "nouveau",
+            "temperature": temp,
+            "gpu_util": None,
+            "memory_util": None,
+            "memory_total": None,
+            "memory_used": None,
+            "memory_free": None,
+            "power_watts": None,
+            "fan_speed": None,
+            "voltage": voltage,
+        }
+    ]
+
+
+def get_gpu_stats(sensors_output=None):
+    """Основной метод"""
+    nvidia = _get_gpu_nvidia_ml()
+    if nvidia:
+        return nvidia
+    return _parse_nouveau(sensors_output)
+
+
+
+================================================================================
+📄 ФАЙЛ: monitors/memory.py
+📏 Размер: 558 символов
+================================================================================
+
+"""Сбор статистики оперативной памяти и swap"""
+
+import psutil
+
+
+def get_memory_stats():
+    """Возвращает RAM и swap"""
+    mem = psutil.virtual_memory()
+    swap = psutil.swap_memory()
+
+    return {
+        "total_gb": round(mem.total / (1024**3), 1),
+        "used_gb": round(mem.used / (1024**3), 1),
+        "available_gb": round(mem.available / (1024**3), 1),
+        "percent": mem.percent,
+        "swap_total_gb": round(swap.total / (1024**3), 1),
+        "swap_used_gb": round(swap.used / (1024**3), 1),
+        "swap_percent": swap.percent,
+    }
+
+
+
+================================================================================
+📄 ФАЙЛ: monitors/network.py
+📏 Размер: 1017 символов
+================================================================================
+
+"""Сетевая статистика и пинг"""
+
+import subprocess
+import re
+import psutil
+
+
+def get_network_stats():
+    net = psutil.net_io_counters()
+    return {
+        "sent_mb": round(net.bytes_sent / (1024**2), 1),
+        "recv_mb": round(net.bytes_recv / (1024**2), 1),
+        "packets_sent": net.packets_sent,
+        "packets_recv": net.packets_recv,
+    }
+
+
+def ping_hosts():
+    hosts = [
+        {"label": "Google DNS", "ip": "8.8.8.8"},
+        {"label": "Cloudflare", "ip": "1.1.1.1"},
+    ]
+    results = []
+    for host in hosts:
+        try:
+            output = subprocess.check_output(
+                f"ping -c 2 -W 1 {host['ip']}",
+                shell=True,
+                text=True,
+                timeout=3,
+            )
+            match = re.search(r"rtt min/avg/max/mdev = [\d.]+/([\d.]+)/", output)
+            ping_ms = round(float(match.group(1)), 1) if match else None
+        except Exception:
+            ping_ms = None
+        results.append({**host, "ping_ms": ping_ms})
+    return results
+
+
+
+================================================================================
+📄 ФАЙЛ: monitors/processes.py
+📏 Размер: 978 символов
+================================================================================
+
+"""Топ процессов по CPU"""
+
+import psutil
+
+
+def get_top_processes(limit=20):
+    processes = []
+    for proc in sorted(
+        psutil.process_iter(
+            ["pid", "name", "cpu_percent", "memory_percent", "memory_info"]
+        ),
+        key=lambda p: (p.info.get("cpu_percent") or 0),
+        reverse=True,
+    )[:limit]:
+        try:
+            info = proc.info
+            processes.append(
+                {
+                    "pid": info["pid"],
+                    "name": info["name"],
+                    "cpu": round(info["cpu_percent"] or 0, 1),
+                    "memory": round(info["memory_percent"] or 0, 1),
+                    "rss_mb": (
+                        round(info["memory_info"].rss / (1024 * 1024), 1)
+                        if info.get("memory_info")
+                        else 0
+                    ),
+                }
+            )
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return processes
+
+
+
+================================================================================
+📄 ФАЙЛ: monitors/sensors.py
+📏 Размер: 4052 символов
+================================================================================
+
+"""Парсинг температур через sensors -u (регулярки, просто и надёжно)"""
+
+import subprocess
+import re
+
+
+def get_sensors_raw_output():
+    """Возвращает сырой вывод sensors -u как строку"""
+    try:
+        return subprocess.check_output("sensors -u", shell=True, text=True, timeout=5)
+    except Exception:
+        return ""
+
+
+def extract_temps(sensors_output=None):
+    """Извлекает ВСЕ температуры из вывода sensors -u."""
+    if sensors_output is None:
+        sensors_output = get_sensors_raw_output()
+
+    temps = []
+    current_chip = None
+    current_subchip = None
+
+    for raw_line in sensors_output.split("\n"):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        # Определяем уровень по отступу
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if indent == 0:
+            # Чип: "coretemp-isa-0000", "nouveau-pci-0200"
+            current_chip = stripped.rstrip(":")
+            current_subchip = None
+
+        elif indent == 2 and ":" in stripped:
+            key, _, val = stripped.partition(": ")
+            key = key.strip()
+            val = val.strip()
+
+            if key == "Adapter" or not val:
+                if not val:
+                    current_subchip = key  # подсекция: "Package id 0:"
+                continue
+
+            # Значение на 2-м уровне
+            try:
+                val = float(val)
+            except ValueError:
+                pass
+
+            if (
+                "temp" in key.lower()
+                and "input" in key.lower()
+                and isinstance(val, (int, float))
+            ):
+                label = f"{current_chip}: {key}" if current_chip else key
+                label = label.replace("_input", "").replace("temp", "T°")
+                temps.append(
+                    {
+                        "chip": current_chip or "",
+                        "sensor": key,
+                        "value": round(val, 1),
+                        "label": label,
+                    }
+                )
+
+        elif indent == 4 and ":" in stripped and current_subchip:
+            key, _, val = stripped.partition(": ")
+            key = key.strip()
+            val = val.strip()
+            if not val:
+                continue
+            try:
+                val = float(val)
+            except ValueError:
+                pass
+
+            if (
+                "temp" in key.lower()
+                and "input" in key.lower()
+                and isinstance(val, (int, float))
+            ):
+                label = f"{current_chip}: {current_subchip}: {key}"
+                label = label.replace("_input", "").replace("temp", "T°")
+                temps.append(
+                    {
+                        "chip": current_chip or "",
+                        "sensor": key,
+                        "value": round(val, 1),
+                        "label": label,
+                    }
+                )
+
+    return sorted(temps, key=lambda x: x["value"], reverse=True)
+
+
+def get_cpu_temps_by_socket(sensors_output=None):
+    """
+    Через регулярки ищет Package id 0 и Package id 1.
+    Возвращает {0: temp, 1: temp}
+    """
+    if sensors_output is None:
+        sensors_output = get_sensors_raw_output()
+
+    socket_temps = {}
+
+    # Ищем "Package id 0:\n  temp1_input: XX.X"
+    pattern = r"coretemp-isa-(\d+).*?Package id \d+:\s*\n\s+temp1_input:\s+([\d.]+)"
+    matches = re.findall(pattern, sensors_output, re.DOTALL)
+    for socket_str, temp_str in matches:
+        socket_num = int(socket_str)
+        socket_temps[socket_num] = round(float(temp_str), 1)
+
+    return socket_temps
+
+
+def get_cpu_temp(all_temps):
+    """Максимальная температура CPU"""
+    if not all_temps:
+        return None
+    package_temps = [t["value"] for t in all_temps if "Package" in t.get("label", "")]
+    if package_temps:
+        return max(package_temps)
+    core_temps = [
+        t["value"] for t in all_temps if "coretemp" in t.get("chip", "").lower()
+    ]
+    return max(core_temps) if core_temps else None
+
+
+
+================================================================================
+📄 ФАЙЛ: requirements.txt
+📏 Размер: 25 символов
+================================================================================
+
+flask
+psutil
+nvidia-ml-py
+
+
+================================================================================
+📄 ФАЙЛ: static/monitor.js
+📏 Размер: 10982 символов
+================================================================================
+
+/**
+ * Форматирование байтов
+ */
+function formatBytes(b) {
+  if (!b || b === 0) return "0 B";
+  const k = 1024;
+  const sizes = ["B", "KB", "MB", "GB", "TB"];
+  const i = Math.floor(Math.log(b) / Math.log(k));
+  return parseFloat((b / Math.pow(k, i)).toFixed(1)) + " " + sizes[i];
+}
+
+/**
+ * Форматирование чисел с разделителями
+ */
+function formatNum(n) {
+  return new Intl.NumberFormat().format(n || 0);
+}
+
+/**
+ * Класс для прогресс-бара
+ */
+function barClass(v) {
+  return v < 50 ? "low" : v < 80 ? "mid" : "high";
+}
+
+/**
+ * Класс для блока ядра
+ */
+function coreClass(v) {
+  return v < 10 ? "val-0" : v < 40 ? "val-1" : v < 75 ? "val-2" : "val-3";
+}
+
+/**
+ * Группировка ядер по физическим сокетам
+ */
+function renderCoresBySocket(
+  perCoreData,
+  physicalCoresCount,
+  totalLogicalCores,
+  socketTemps,
+) {
+  const container = document.getElementById("cpu-sockets-container");
+  if (!perCoreData || perCoreData.length === 0) {
+    container.innerHTML = "";
+    return;
+  }
+
+  // Если нет физических ядер или один сокет — показываем просто все
+  if (!physicalCoresCount || physicalCoresCount <= totalLogicalCores / 2 + 1) {
+    container.innerHTML = `
+            <div class="socket-section">
+                <h3>Все ядра</h3>
+                <div class="core-grid">
+                    ${perCoreData
+                      .map(
+                        (c) =>
+                          `<div class="core-block ${coreClass(c.percent)}">
+                            <div class="num">${c.percent}%</div>
+                            <div class="pct">C${c.core}</div>
+                        </div>`,
+                      )
+                      .join("")}
+                </div>
+            </div>`;
+    return;
+  }
+
+  // Два сокета
+  const logicalPerSocket = totalLogicalCores / 2;
+  let html = "";
+
+  for (let socket = 0; socket < 2; socket++) {
+    const start = socket * logicalPerSocket;
+    const end = start + logicalPerSocket;
+    const socketCores = perCoreData.slice(start, end);
+    const socketTemp =
+      socketTemps && socketTemps[socket] ? socketTemps[socket] + "°C" : "N/A";
+
+    html += `
+            <div class="socket-section">
+                <h3>🔌 Процессор ${socket + 1} (Socket ${socket}) — <span style="color: var(--accent);">${socketTemp}</span></h3>
+                <div class="core-grid">
+                    ${socketCores
+                      .map(
+                        (c) =>
+                          `<div class="core-block ${coreClass(c.percent)}">
+                            <div class="num">${c.percent}%</div>
+                            <div class="pct">C${c.core}</div>
+                        </div>`,
+                      )
+                      .join("")}
+                </div>
+            </div>`;
+  }
+
+  container.innerHTML = html;
+}
+
+/**
+ * Главная функция обновления
+ */
+function update() {
+  fetch("/api/stats")
+    .then((r) => r.json())
+    .then((d) => {
+      // === Шапка ===
+      document.getElementById("hostname").textContent = d.hostname;
+      document.getElementById("system").textContent = d.system;
+      const u = d.uptime_seconds;
+      const dd = Math.floor(u / 86400);
+      const hh = Math.floor((u % 86400) / 3600);
+      const mm = Math.floor((u % 3600) / 60);
+      document.getElementById("uptime").textContent = `${dd}д ${hh}ч ${mm}м`;
+
+      // === Алерты ===
+      const ac = document.getElementById("alert-container");
+      ac.innerHTML = d.alerts
+        .map(
+          (a) =>
+            `<div class="alert ${a.level === "danger" ? "" : "warning"}">
+                        <b>${a.source}:</b> ${a.message}
+                    </div>`,
+        )
+        .join("");
+
+      // === CPU ===
+      document.getElementById("cpu-cores").textContent = d.cpu.cores;
+      document.getElementById("cpu-total-val").textContent =
+        d.cpu.total_percent + "%";
+      const ctb = document.getElementById("cpu-total-bar");
+      ctb.style.width = d.cpu.total_percent + "%";
+      ctb.textContent = d.cpu.total_percent + "%";
+      ctb.className = "bar-fill " + barClass(d.cpu.total_percent);
+
+      document.getElementById("cpu-freq").textContent = d.cpu.frequency_current
+        ? d.cpu.frequency_current + " / " + d.cpu.frequency_max + " MHz"
+        : "N/A";
+
+      // Температура CPU (максимальная из сокетов)
+      const cpuTempDisplay = d.cpu.socket_temps
+        ? `Socket 0: ${d.cpu.socket_temps[0] || "N/A"}°C | Socket 1: ${d.cpu.socket_temps[1] || "N/A"}°C`
+        : d.cpu.temperature
+          ? d.cpu.temperature + "°C"
+          : "N/A";
+      document.getElementById("cpu-temp").textContent = cpuTempDisplay;
+
+      document.getElementById("load-avg").textContent =
+        d.cpu.load_avg_1m +
+        " / " +
+        d.cpu.load_avg_5m +
+        " / " +
+        d.cpu.load_avg_15m;
+      document.getElementById("ctx-sw").textContent = formatNum(
+        d.cpu.ctx_switches,
+      );
+
+      // Отрисовка ядер по сокетам
+      renderCoresBySocket(
+        d.cpu.per_core,
+        d.cpu.physical_cores,
+        d.cpu.cores,
+        d.cpu.socket_temps,
+      );
+
+      // === GPU ===
+      document.getElementById("gpu-count").textContent = d.gpu.length;
+      const gc = document.getElementById("gpu-container");
+      if (d.gpu.length === 0) {
+        gc.innerHTML = '<p class="text-muted">GPU не обнаружены</p>';
+      } else {
+        gc.innerHTML = d.gpu
+          .map((g) => {
+            const driverBadge =
+              g.driver === "nouveau"
+                ? '<span style="color:#888; font-size:0.7em;">[Nouveau]</span>'
+                : '<span style="color:var(--green); font-size:0.7em;">[NVIDIA]</span>';
+
+            return `
+                    <div class="gpu-card">
+                        <div class="row"><b>${g.name}</b> ${driverBadge}</div>
+                        <div class="row"><span>Температура</span><span style="color:${g.temperature > 70 ? "var(--red)" : "var(--green)"}">${g.temperature || "N/A"}°C</span></div>
+                        ${g.voltage ? `<div class="row"><span>Напряжение</span><span>${g.voltage} V</span></div>` : ""}
+                        ${
+                          g.gpu_util !== null
+                            ? `
+                        <div class="row"><span>GPU Util</span><span>${g.gpu_util}%</span></div>
+                        <div class="bar"><div class="bar-fill ${barClass(g.gpu_util)}" style="width:${g.gpu_util}%"></div></div>
+                        `
+                            : '<div class="row"><span>Утилизация</span><span class="text-muted">N/A (Nouveau)</span></div>'
+                        }
+                        ${
+                          g.memory_total
+                            ? `
+                        <div class="row"><span>VRAM</span><span>${formatBytes(g.memory_used)} / ${formatBytes(g.memory_total)}</span></div>
+                        <div class="bar"><div class="bar-fill ${barClass(g.memory_util)}" style="width:${g.memory_util}%"></div></div>
+                        `
+                            : ""
+                        }
+                        ${g.power_watts ? `<div class="row"><span>Power</span><span>${g.power_watts} W</span></div>` : ""}
+                        ${g.fan_speed ? `<div class="row"><span>Fan</span><span>${g.fan_speed}%</span></div>` : ""}
+                    </div>
+                `;
+          })
+          .join("");
+      }
+
+      // === RAM ===
+      document.getElementById("ram-val").textContent = d.memory.percent + "%";
+      const rb = document.getElementById("ram-bar");
+      rb.style.width = d.memory.percent + "%";
+      rb.textContent = d.memory.percent + "%";
+      rb.className = "bar-fill " + barClass(d.memory.percent);
+      document.getElementById("ram-total").textContent =
+        formatBytes(d.memory.total_gb * 1024 * 1024 * 1024) +
+        " / " +
+        formatBytes(d.memory.available_gb * 1024 * 1024 * 1024);
+
+      // Swap
+      document.getElementById("swap-val").textContent =
+        d.memory.swap_percent + "%";
+      const sb = document.getElementById("swap-bar");
+      sb.style.width = d.memory.swap_percent + "%";
+      sb.textContent = d.memory.swap_percent + "%";
+      sb.className = "bar-fill " + barClass(d.memory.swap_percent);
+
+      // === Сеть ===
+      document.getElementById("net-sent").textContent = formatBytes(
+        d.network.sent_mb * 1024 * 1024,
+      );
+      document.getElementById("net-recv").textContent = formatBytes(
+        d.network.recv_mb * 1024 * 1024,
+      );
+
+      // Пинги
+      const pc = document.getElementById("ping-container");
+      pc.innerHTML = d.pings
+        .map(
+          (p) =>
+            `<div class="row">
+                    <span>${p.label} (${p.ip})</span>
+                    <span class="${p.ping_ms ? "ping-ok" : "ping-fail"}">
+                        ${p.ping_ms ? p.ping_ms + " ms" : "❌ нет ответа"}
+                    </span>
+                </div>`,
+        )
+        .join("");
+
+      const pingOk = d.pings.every((p) => p.ping_ms);
+      document.getElementById("ping-status").innerHTML = pingOk
+        ? '<span class="dot green"></span> Сеть ОК'
+        : '<span class="dot red"></span> Проблемы';
+
+      // === Температуры ===
+      const tg = document.getElementById("temps-grid");
+      tg.innerHTML = d.all_temps
+        .map(
+          (t) =>
+            `<div class="temp-block">
+                    <div class="temp-label">${t.label}</div>
+                    <div class="temp-value" style="color:${t.value > 70 ? "var(--red)" : t.value > 50 ? "var(--yellow)" : "var(--green)"}">${t.value}°C</div>
+                </div>`,
+        )
+        .join("");
+
+      // === Диски ===
+      const dc = document.getElementById("disks-container");
+      dc.innerHTML = d.disks
+        .map(
+          (dd) => `
+                <div class="disk-row">
+                    <div class="row"><b>${dd.device}</b> (${dd.mount}) <span>${dd.percent}%</span></div>
+                    <div class="bar"><div class="bar-fill ${barClass(dd.percent)}" style="width:${dd.percent}%">${dd.percent}%</div></div>
+                    <div class="row disk-info">
+                        <span>Всего: ${formatBytes(dd.total)}</span>
+                        <span>Свободно: ${formatBytes(dd.free)}</span>
+                    </div>
+                </div>
+            `,
+        )
+        .join("");
+
+      // === Процессы ===
+      const pt = document.getElementById("processes-tbody");
+      pt.innerHTML = d.processes
+        .map(
+          (p) =>
+            `<tr>
+                    <td>${p.pid}</td>
+                    <td>${p.name}</td>
+                    <td style="color:${p.cpu > 50 ? "var(--red)" : "inherit"}">${p.cpu}%</td>
+                    <td>${p.memory}%</td>
+                    <td>${p.rss_mb} MB</td>
+                </tr>`,
+        )
+        .join("");
+    })
+    .catch((err) => {
+      console.error("Ошибка получения данных:", err);
+    });
+}
+
+// Запуск
+document.addEventListener("DOMContentLoaded", () => {
+  update();
+  setInterval(update, 2000);
+});
+
+
+
+================================================================================
+📄 ФАЙЛ: static/style.css
+📏 Размер: 4145 символов
+================================================================================
+
+:root {
+  --bg: #0a0e14;
+  --card: #131820;
+  --text: #bfc7d5;
+  --accent: #39bae6;
+  --green: #7fd962;
+  --yellow: #ffb454;
+  --red: #f26d78;
+  --border: #1e2530;
+}
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+body {
+  font-family: "SF Mono", "JetBrains Mono", "Fira Code", monospace;
+  background: var(--bg);
+  color: var(--text);
+  padding: 20px;
+  min-height: 100vh;
+}
+
+.container {
+  max-width: 1600px;
+  margin: 0 auto;
+}
+
+/* Шапка */
+.header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 20px;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.header h1 {
+  font-size: 1.4em;
+  color: var(--accent);
+}
+
+.header .status {
+  display: flex;
+  gap: 15px;
+  font-size: 0.8em;
+}
+
+.status .dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+  margin-right: 5px;
+}
+
+.dot.green {
+  background: var(--green);
+  box-shadow: 0 0 6px var(--green);
+}
+
+.dot.yellow {
+  background: var(--yellow);
+  box-shadow: 0 0 6px var(--yellow);
+}
+
+.dot.red {
+  background: var(--red);
+  box-shadow: 0 0 6px var(--red);
+}
+
+/* Сетка карточек */
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+  gap: 16px;
+}
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px;
+}
+
+.card h2 {
+  font-size: 0.9em;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  margin-bottom: 12px;
+  color: var(--accent);
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 8px;
+}
+
+.card h3 {
+  margin: 15px 0 10px 0;
+  color: #888;
+  font-size: 0.75em;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.full {
+  grid-column: 1 / -1;
+}
+
+/* Типографика */
+.row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 4px 0;
+  font-size: 0.82em;
+}
+
+.text-muted {
+  color: #666;
+}
+
+/* Прогресс-бары */
+.bar {
+  width: 100%;
+  height: 18px;
+  background: #1a202a;
+  border-radius: 9px;
+  overflow: hidden;
+  margin: 4px 0;
+}
+
+.bar-fill {
+  height: 100%;
+  border-radius: 9px;
+  transition: width 0.4s ease;
+  text-align: center;
+  line-height: 18px;
+  font-size: 0.7em;
+  color: #fff;
+}
+
+.bar-fill.low {
+  background: var(--green);
+}
+
+.bar-fill.mid {
+  background: var(--yellow);
+}
+
+.bar-fill.high {
+  background: var(--red);
+}
+
+/* Сетка ядер */
+.core-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(60px, 1fr));
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.core-block {
+  background: #1a202a;
+  border-radius: 4px;
+  text-align: center;
+  padding: 6px 4px;
+  font-size: 0.65em;
+  transition: background 0.3s;
+}
+
+.core-block.val-0 {
+  background: #141b23;
+}
+
+.core-block.val-1 {
+  background: #1a2a1a;
+}
+
+.core-block.val-2 {
+  background: #2a2a1a;
+}
+
+.core-block.val-3 {
+  background: #2a1a1a;
+}
+
+.core-block .num {
+  font-size: 1.1em;
+  font-weight: bold;
+}
+
+.core-block .pct {
+  color: #888;
+}
+
+/* Секция процессорных сокетов */
+.socket-section {
+  margin-bottom: 16px;
+}
+
+.socket-divider {
+  border: none;
+  border-top: 1px dashed #2a3040;
+  margin: 12px 0 8px 0;
+}
+
+/* Сеть */
+.ping-ok {
+  color: var(--green);
+}
+
+.ping-fail {
+  color: var(--red);
+}
+
+/* Алерты */
+.alert {
+  background: #2a1a1a;
+  border-left: 3px solid var(--red);
+  padding: 8px 12px;
+  margin: 6px 0;
+  border-radius: 4px;
+  font-size: 0.78em;
+}
+
+.alert.warning {
+  background: #2a251a;
+  border-color: var(--yellow);
+}
+
+/* Датчики температуры */
+.temps-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 8px;
+}
+
+.temp-block {
+  background: #1a202a;
+  padding: 8px;
+  border-radius: 6px;
+  text-align: center;
+}
+
+.temp-block .temp-label {
+  font-size: 0.7em;
+  color: #888;
+}
+
+.temp-block .temp-value {
+  font-size: 1.3em;
+  font-weight: bold;
+}
+
+/* Таблица процессов */
+.table-wrapper {
+  overflow-x: auto;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.78em;
+}
+
+th,
+td {
+  padding: 6px 8px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+}
+
+th {
+  color: var(--accent);
+}
+
+tr:hover {
+  background: #1a202a;
+}
+
+/* Адаптив */
+@media (max-width: 768px) {
+  .grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+
+
+================================================================================
+📄 ФАЙЛ: templates/index.html
+📏 Размер: 3986 символов
+================================================================================
+
+<!DOCTYPE html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Server Monitor — ИИ Сервер</title>
+    <link rel="stylesheet" href="/static/style.css" />
+  </head>
+  <body>
+    <div class="container">
+      <!-- Шапка -->
+      <div class="header">
+        <h1>⚡ <span id="hostname">...</span> — ИИ Сервер</h1>
+        <div class="status">
+          <span>🕐 <span id="uptime">...</span></span>
+          <span>🖥️ <span id="system">...</span></span>
+          <span>📡 <span id="ping-status">...</span></span>
+        </div>
+      </div>
+
+      <!-- Алерты -->
+      <div id="alert-container"></div>
+
+      <!-- Сетка карточек -->
+      <div class="grid">
+        <!-- CPU -->
+        <div class="card">
+          <h2>💻 Процессоры (<span id="cpu-cores">--</span> логических ядер)</h2>
+          <div class="row">
+            <span>Общая загрузка CPU</span><span id="cpu-total-val">--</span>
+          </div>
+          <div class="bar">
+            <div class="bar-fill" id="cpu-total-bar" style="width:0%">0%</div>
+          </div>
+          <div class="row">
+            <span>Частота</span><span id="cpu-freq">--</span>
+          </div>
+          <div class="row">
+            <span>Температура CPU</span><span id="cpu-temp">--</span>
+          </div>
+          <div class="row">
+            <span>Load Average (1m / 5m / 15m)</span><span id="load-avg">--</span>
+          </div>
+          <div class="row">
+            <span>Переключений контекста</span><span id="ctx-sw">--</span>
+          </div>
+
+          <!-- Секция ядер по процессорам -->
+          <div id="cpu-sockets-container">
+            <!-- Динамически заполняется из JS -->
+          </div>
+        </div>
+
+        <!-- GPU -->
+        <div class="card" id="gpu-card">
+          <h2>🎮 Видеокарта (<span id="gpu-count">0</span>)</h2>
+          <div id="gpu-container">
+            <p class="text-muted">GPU не обнаружены (установите pynvml)</p>
+          </div>
+        </div>
+
+        <!-- Память -->
+        <div class="card">
+          <h2>🧠 Память</h2>
+          <div class="row">
+            <span>RAM</span><span id="ram-val">--</span>
+          </div>
+          <div class="bar">
+            <div class="bar-fill" id="ram-bar" style="width:0%">0%</div>
+          </div>
+          <div class="row">
+            <span>Всего / Доступно</span><span id="ram-total">--</span>
+          </div>
+          <div class="row">
+            <span>Swap</span><span id="swap-val">--</span>
+          </div>
+          <div class="bar">
+            <div class="bar-fill" id="swap-bar" style="width:0%">0%</div>
+          </div>
+        </div>
+
+        <!-- Сеть и пинг -->
+        <div class="card">
+          <h2>🌐 Сеть и пинг</h2>
+          <div class="row">
+            <span>📤 Отправлено</span><span id="net-sent">--</span>
+          </div>
+          <div class="row">
+            <span>📥 Получено</span><span id="net-recv">--</span>
+          </div>
+          <div id="ping-container"></div>
+        </div>
+
+        <!-- Температуры -->
+        <div class="card full">
+          <h2>🌡️ Все датчики температуры</h2>
+          <div class="temps-grid" id="temps-grid"></div>
+        </div>
+
+        <!-- Диски -->
+        <div class="card full">
+          <h2>💾 Диски</h2>
+          <div id="disks-container"></div>
+        </div>
+
+        <!-- Процессы -->
+        <div class="card full">
+          <h2>📈 Топ 20 процессов</h2>
+          <div class="table-wrapper">
+            <table>
+              <thead>
+                <tr>
+                  <th>PID</th>
+                  <th>Процесс</th>
+                  <th>CPU %</th>
+                  <th>RAM %</th>
+                  <th>RSS MB</th>
+                </tr>
+              </thead>
+              <tbody id="processes-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script src="/static/monitor.js"></script>
+  </body>
+</html>
+
+

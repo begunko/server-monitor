@@ -1,163 +1,104 @@
-import os
+"""Server Monitor — главный файл приложения"""
+
 import time
-import platform
 from datetime import datetime
+import platform
 
 from flask import Flask, render_template, jsonify
-import psutil
+
+from monitors.cpu import get_cpu_stats
+from monitors.memory import get_memory_stats
+from monitors.gpu import get_gpu_stats
+from monitors.disks import get_disk_stats
+from monitors.network import get_network_stats, ping_hosts
+from monitors.sensors import (
+    get_sensors_raw_output,
+    extract_temps,
+    get_cpu_temp,
+    get_cpu_temps_by_socket,
+)
+from monitors.processes import get_top_processes
+from monitors.alerts import check_alerts
 
 app = Flask(__name__)
 
 
 def get_system_info():
-    """Собирает всю информацию о системе"""
+    """Собирает всю статистику системы"""
+    # Базовые данные
+    cpu = get_cpu_stats()
+    memory = get_memory_stats()
+    disks = get_disk_stats()
+    network = get_network_stats()
+    pings = ping_hosts()
 
-    # CPU информация
-    cpu_percent = psutil.cpu_percent(interval=1, percpu=True)
-    cpu_freq = psutil.cpu_freq()
-    cpu_stats = psutil.cpu_stats()
+    # ОДИН вызов sensors -u для всего
+    sensors_output = get_sensors_raw_output()
 
-    # Загрузка по ядрам (в процентах)
-    cpu_per_core = []
-    for i, percent in enumerate(cpu_percent):
-        cpu_per_core.append({"core": i, "percent": percent})
+    # Температуры из sensors
+    all_temps = extract_temps(sensors_output)
+    cpu_temp = get_cpu_temp(all_temps)
+    socket_temps = get_cpu_temps_by_socket(sensors_output)
 
-    # Общая загрузка CPU
-    cpu_total = psutil.cpu_percent(interval=0.5)
+    # GPU — передаём тот же вывод sensors
+    gpu = get_gpu_stats(sensors_output)
 
-    # Load average (1, 5, 15 минут)
-    load_avg = psutil.getloadavg() if hasattr(psutil, "getloadavg") else (0, 0, 0)
+    # Процессы
+    processes = get_top_processes()
 
-    # Температура CPU (если доступна)
-    cpu_temp = None
-    if hasattr(psutil, "sensors_temperatures"):
-        temps = psutil.sensors_temperatures()
-        if "coretemp" in temps:
-            cpu_temp = temps["coretemp"][0].current
-        elif "cpu_thermal" in temps:
-            cpu_temp = temps["cpu_thermal"][0].current
-
-    # Память
-    memory = psutil.virtual_memory()
-    swap = psutil.swap_memory()
-
-    # Диски
-    disks = []
-    for partition in psutil.disk_partitions():
-        try:
-            usage = psutil.disk_usage(partition.mountpoint)
-            disks.append(
-                {
-                    "device": partition.device,
-                    "mount": partition.mountpoint,
-                    "total": usage.total,
-                    "used": usage.used,
-                    "free": usage.free,
-                    "percent": usage.percent,
-                }
-            )
-        except PermissionError:
-            continue
-
-    # Сеть
-    net_io = psutil.net_io_counters()
-
-    # Процессы (топ по CPU)
-    processes = []
-    for proc in sorted(
-        psutil.process_iter(["pid", "name", "cpu_percent", "memory_percent"]),
-        key=lambda p: p.info["cpu_percent"] or 0,
-        reverse=True,
-    )[:10]:
-        try:
-            processes.append(
-                {
-                    "pid": proc.info["pid"],
-                    "name": proc.info["name"],
-                    "cpu": proc.info["cpu_percent"] or 0,
-                    "memory": proc.info["memory_percent"] or 0,
-                }
-            )
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            continue
+    # Алерты
+    alerts = check_alerts(cpu_temp, gpu, memory["percent"])
 
     # Uptime
-    boot_time = psutil.boot_time()
-    uptime_seconds = time.time() - boot_time
-    uptime_days = int(uptime_seconds // 86400)
-    uptime_hours = int((uptime_seconds % 86400) // 3600)
-    uptime_minutes = int((uptime_seconds % 3600) // 60)
+    boot_time = __import__("psutil").boot_time()
+    uptime_seconds = int(time.time() - boot_time)
 
     return {
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "hostname": platform.node(),
         "system": f"{platform.system()} {platform.release()}",
-        "python_version": platform.python_version(),
         "cpu": {
-            "total_percent": cpu_total,
-            "cores": psutil.cpu_count(logical=True),
-            "physical_cores": psutil.cpu_count(logical=False),
-            "frequency": {
-                "current": cpu_freq.current if cpu_freq else None,
-                "max": cpu_freq.max if cpu_freq else None,
-            },
-            "load_avg": {
-                "1min": load_avg[0],
-                "5min": load_avg[1],
-                "15min": load_avg[2],
-            },
-            "per_core": cpu_per_core,
+            **cpu,
             "temperature": cpu_temp,
-            "ctx_switches": cpu_stats.ctx_switches,
-            "interrupts": cpu_stats.interrupts,
+            "socket_temps": socket_temps,
         },
-        "memory": {
-            "total": memory.total,
-            "available": memory.available,
-            "used": memory.used,
-            "percent": memory.percent,
-            "swap_total": swap.total,
-            "swap_used": swap.used,
-            "swap_percent": swap.percent,
-        },
+        "all_temps": all_temps,
+        "gpu": gpu,
+        "memory": memory,
         "disks": disks,
-        "network": {
-            "bytes_sent": net_io.bytes_sent,
-            "bytes_recv": net_io.bytes_recv,
-            "packets_sent": net_io.packets_sent,
-            "packets_recv": net_io.packets_recv,
-        },
+        "network": network,
+        "pings": pings,
         "processes": processes,
-        "uptime": {
-            "days": uptime_days,
-            "hours": uptime_hours,
-            "minutes": uptime_minutes,
-            "seconds": int(uptime_seconds),
-        },
+        "uptime_seconds": uptime_seconds,
+        "alerts": alerts,
     }
 
 
 @app.route("/")
 def index():
-    """Главная страница с дашбордом"""
     return render_template("index.html")
 
 
 @app.route("/api/stats")
 def api_stats():
-    """API для получения статистики в JSON формате"""
     return jsonify(get_system_info())
 
 
 @app.route("/health")
 def health():
-    """Health check endpoint"""
     return jsonify({"status": "ok", "timestamp": datetime.now().isoformat()})
 
 
 if __name__ == "__main__":
-    # Для продакшена используйте gunicorn или waitress
-    # app.run(host='0.0.0.0', port=5000, debug=False)
+    sensors_output = get_sensors_raw_output()
+    socket_temps = get_cpu_temps_by_socket(sensors_output)
+    gpu_test = get_gpu_stats(sensors_output)
 
-    # Для разработки:
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    print(f"[INFO] CPU Socket temps: {socket_temps}")
+    print(f"[INFO] GPUs found: {len(gpu_test)}")
+    for g in gpu_test:
+        print(
+            f"  - {g['name']} (driver: {g['driver']}, temp: {g.get('temperature')}°C, voltage: {g.get('voltage')}V)"
+        )
+
+    app.run(host="0.0.0.0", port=5000, debug=False)
